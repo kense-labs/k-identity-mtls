@@ -72,4 +72,48 @@ fn enrollment_cases() {
         let post = if i == 0 { peer.node[..] == "worker-a" && peer.serial[..] == "*" && out.len > 200 } else { peer.node[..] == "prior" && peer.serial.len == 0 && out[..] == prefix };
         law(196 + i, i == 0, ok, post);
     }
+    renewal_cases(example, anchor, bundle);
+}
+fn renewal_cases(key: const u8[:], anchor: const u8[:], bundle: const u8[:]) {
+    let starts = [19500101000000, 19991230235959, 20000229093000, 20231115140300, 20240228211700, 20261231235959, 20380119031407, 20490901000000];
+    let ends = [19500430235959, 19500501000000, 19500501000001, 20000428235958, 20000428235959, 20000429000000, 20000628092959, 20000628093000, 20000628093001, 20240314140259, 20240314140300, 20240314140301, 20240627211659, 20240627211700, 20240627211701, 20270430235958, 20270430235959, 20270501000000, 20380519031406, 20380519031407, 20380519031408, 20491229235959, 20491230000000, 20491230000001];
+    for i in 24 {
+        let ok = identity_mtls::renewal_due(ends[i], starts[i / 3]);
+        law(324 + i, i % 3 != 2, ok, identity_mtls::renewal_due(starts[i / 3], ends[i]));
+    }
+    let at: i64 = 20270301000000;
+    let current = identity_mtls::Peer { "worker-a", "prior", 20270303000000 };
+    var initial = identity_mtls::Renewal { .. };
+    assert(identity_mtls::init_renewal(initial, current, 7, key, anchor));
+    var csr = str("");
+    assert(identity_mtls::poll_renewal(initial, at, 100, key, csr) == 1);
+    for i in 64 {
+        var state = initial;
+        let id = if (i & 1) == 0 { 1 } else { 2 };
+        let tick = if (i & 2) == 0 { 30099 } else { 30100 };
+        let response = if (i & 4) == 0 { bundle } else { "" };
+        let confirmed = (i & 8) == 0;
+        let ack = if (i & 16) == 0 { 1 } else { 0 };
+        let time = if (i & 32) == 0 { at } else { 20270901000000 };
+        var leaf = str("");
+        let staged = identity_mtls::stage_renewal(state, id, time, tick, response, anchor, key, leaf);
+        let expect_stage = (i & 39) == 0;
+        let prior = state.generation == 7 && state.active.serial[..] == "prior" && staged == expect_stage && (leaf.len > 0) == expect_stage;
+        let accepted = identity_mtls::finish_renewal(state, ack, 30101, confirmed);
+        let changed = state.generation == 8;
+        let post = if i == 0 { accepted && state.phase == 0 && state.active.serial[..] == "*" && state.next_ms == 30101 && !identity_mtls::finish_renewal(state, 1, 30102, true) } else { state.generation == 7 && state.active.serial[..] == "prior" };
+        law(348 + i, i == 0, changed, prior && post);
+    }
+    for i in 16 {
+        var state = initial;
+        let timeout = (i & 1) != 0;
+        var empty = str("");
+        if timeout { assert(identity_mtls::poll_renewal(state, at, 30100, key, empty) == 0); }
+        else { assert(identity_mtls::finish_renewal(state, 1, 30100, false)); }
+        let ticks = [30099, 30100, 31099, 31100, 31101, 31200, 60000, 61000];
+        let rc = identity_mtls::poll_renewal(state, at, ticks[i / 2], key, empty);
+        let expected = i >= 6;
+        let post = state.generation == 7 && state.active.serial[..] == "prior" && state.delay_ms == 2000 && (if expected { rc == 2 && empty[..] == csr[..] && state.phase == 1 } else { rc == (if i < 2 { -1 } else { 0 }) && empty.len == 0 && state.phase == 0 });
+        law(412 + i, expected, rc > 0, post);
+    }
 }

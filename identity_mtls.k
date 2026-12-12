@@ -3,6 +3,8 @@ import std;
 import .internal.mtls_ec;
 import .internal.mtls_ca;
 import .internal.crypto_pem;
+import .internal.mtls_civil;
+import .internal.mtls_sha;
 struct Span { pos: i64 = 0, first: i64 = 0, end: i64 = 0 }
 fn tlv(s: const u8[:], parent: Span&, tag: u8, out: Span&) -> bool {
     let i = parent.pos; if i < 0 || parent.end > s.len || i + 2 > parent.end || s[i] != tag { return false; }
@@ -179,5 +181,83 @@ fn accept_bundle(pem: const u8[:], anchor: const u8[:], node: const u8[:], now: 
     if node_certificate(cert, policy, now, point, candidate) != 0 || point[..] != key[56..] { return false; }
     leaf.append(cert);
     peer = candidate;
+    return true;
+}
+
+// UTC input is YYYYMMDDhhmmss. Use calendar arithmetic across year and leap boundaries.
+fn civil_seconds(t: i64) -> i64 {
+    if !check_date(t) { return -1; }
+    let date = mtls_civil::Date { t / 10000000000, t / 100000000 % 100, t / 1000000 % 100 };
+    return mtls_civil::ordinal(date) * 86400 + t / 10000 % 100 * 3600 + t / 100 % 100 * 60 + t % 100;
+}
+fn renewal_due(expires: i64, now: i64) -> bool {
+    let end = civil_seconds(expires);
+    let start = civil_seconds(now);
+    if end < 0 || start < 0 { return false; }
+    return end - start <= 120 * 86400;
+}
+// Serialized event loop. Only the public point and CA digest survive between calls.
+struct Renewal {
+    active:     Peer     = Peer { .. }, pending: Peer = Peer { .. },
+    point:      u8[..65] = "", root_hash: u8[32] = [0; 32],
+    generation: i64      = 0, attempt: i64 = 0, phase: i64 = 0,
+    last_ms:    i64      = 0, next_ms: i64 = 0, delay_ms: i64 = 1000,
+}
+fn init_renewal(state: Renewal&, current: const Peer&, generation: i64, key: const u8[:], anchor: const u8[:]) -> bool {
+    if state.generation != 0 || generation < 1 || generation >= 9223372036854775807 || !node_name(current.node) || current.serial.len == 0 || !check_date(current.expires) { return false; }
+    if !local_key(key) || anchor.len == 0 || anchor.len > 16384 { return false; }
+    state = Renewal { active: current, point: key[56..], root_hash: mtls_sha::sha256(anchor), generation: generation, .. };
+    return true;
+}
+fn valid_tick(state: const Renewal&, tick: i64) -> bool {
+    return state.generation > 0 && tick >= state.last_ms && tick <= 9223372036854715807;
+}
+fn retry_later(state: Renewal&, tick: i64) {
+    state.phase = 0;
+    state.pending = Peer { .. };
+    state.last_ms = tick;
+    state.next_ms = tick + state.delay_ms;
+    state.delay_ms = min(state.delay_ms * 2, 60000);
+}
+// Positive result identifies one request. Zero means wait. Negative means invalid input.
+fn poll_renewal(state: Renewal&, now: i64, tick: i64, key: const u8[:], request: u8[>..]&) -> i64 {
+    if !valid_tick(state, tick) || !check_date(now) || request.len != 0 { return -1; }
+    if state.phase == 2 { state.last_ms = tick; return 0; }
+    if state.phase == 1 && tick >= state.next_ms { retry_later(state, tick); return 0; }
+    if state.phase != 0 || tick < state.next_ms || !renewal_due(state.active.expires, now) { state.last_ms = tick; return 0; }
+    if state.generation == 9223372036854775807 || state.attempt == 9223372036854775807 || key.len != 121 || key[56..] != state.point[..] { return -1; }
+    if !node_request(key, request) { return -1; }
+    state.attempt += 1;
+    state.phase = 1;
+    state.last_ms = tick;
+    state.next_ms = tick + 30000;
+    return state.attempt;
+}
+fn stage_renewal(state: Renewal&, attempt: i64, now: i64, tick: i64, pem: const u8[:], anchor: const u8[:], key: const u8[:], leaf: u8[>..]&) -> bool {
+    if state.phase != 1 || attempt != state.attempt || !valid_tick(state, tick) || leaf.len != 0 { return false; }
+    var candidate = Peer { .. };
+    var cert = str("");
+    if tick >= state.next_ms || anchor.len > 16384 || key.len != 121 || key[56..] != state.point[..] { retry_later(state, tick); return false; }
+    let pinned = mtls_sha::sha256(anchor);
+    if pinned[..] != state.root_hash[..] || !accept_bundle(pem, anchor, state.active.node, now, key, cert, candidate) { retry_later(state, tick); return false; }
+    if candidate.serial[..] == state.active.serial[..] || candidate.expires <= state.active.expires || renewal_due(candidate.expires, now) { retry_later(state, tick); return false; }
+    state.last_ms = tick;
+    state.phase = 2;
+    state.pending = candidate;
+    leaf.append(cert);
+    return true;
+}
+// Complete a synchronous activation only after the node client confirms its Lease.
+fn finish_renewal(state: Renewal&, attempt: i64, tick: i64, confirmed: bool) -> bool {
+    if !valid_tick(state, tick) || attempt != state.attempt || state.phase == 0 { return false; }
+    if !confirmed { retry_later(state, tick); return true; }
+    if state.phase != 2 { return false; }
+    state.active = state.pending;
+    state.pending = Peer { .. };
+    state.generation += 1;
+    state.phase = 0;
+    state.last_ms = tick;
+    state.next_ms = tick;
+    state.delay_ms = 1000;
     return true;
 }

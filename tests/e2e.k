@@ -6,6 +6,28 @@ fn main() {
     assert(identity_mtls::enroll_request(generated, request));
     var point: u8[65] = [0; 65];
     assert(identity_mtls::request_point(request, point) && point[..] == generated[56..]);
+    var plan = identity_mtls::Renewal { .. };
+    let expired = identity_mtls::Peer { "worker-a", "old", 20260201000000 };
+    let clock: i64 = 20260202000000;
+    assert(identity_mtls::init_renewal(plan, expired, 4, generated, "test-anchor"));
+    assert(!identity_mtls::init_renewal(plan, expired, 5, generated, "test-anchor"));
+    var tick: i64 = 0;
+    let delays = [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000];
+    for i in 8 {
+        var sent = str("");
+        let id = identity_mtls::poll_renewal(plan, clock, tick, generated, sent);
+        assert(id == i + 1 && sent[..] == request[..]);
+        var empty = str("");
+        assert(identity_mtls::poll_renewal(plan, clock, tick + 29999, generated, empty) == 0);
+        assert(!identity_mtls::finish_renewal(plan, id, tick + 29999, true));
+        assert(identity_mtls::poll_renewal(plan, clock, tick + 30000, generated, empty) == 0);
+        tick += 30000 + delays[i];
+        assert(plan.next_ms == tick && plan.phase == 0 && plan.generation == 4);
+        assert(!identity_mtls::finish_renewal(plan, id, tick - 1, false));
+        assert(identity_mtls::poll_renewal(plan, clock, tick - 1, generated, empty) == 0 && empty.len == 0);
+    }
+    assert(!identity_mtls::renewal_due(20260229000000, clock));
+    assert(!identity_mtls::renewal_due(expired.expires, 20260202120060));
     var repeated = str("");
     assert(identity_mtls::node_request(generated, repeated) && repeated[..] == request[..]);
     for size in request.len { assert(!identity_mtls::request_point(request[..size], point)); }
