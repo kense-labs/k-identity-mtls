@@ -1,0 +1,89 @@
+namespace identity_mtls;
+import std;
+import .internal.mtls_ec;
+struct Span { pos: i64 = 0, first: i64 = 0, end: i64 = 0 }
+fn tlv(s: const u8[:], parent: Span&, tag: u8, out: Span&) -> bool {
+    let i = parent.pos; if i < 0 || parent.end > s.len || i + 2 > parent.end || s[i] != tag { return false; }
+    var n = s[i + 1] as i64; var start = i + 2;
+    if n >= 128 {
+        let count = n - 128; if count == 0 || count > 3 || start + count > parent.end || s[start] == 0 { return false; }
+        n = 0; for j in count { n = n * 256 + s[start + j]; } if n < 128 { return false; } start += count; }
+    if start + n > parent.end { return false; }
+    out = Span { start, start, start + n }; parent.pos = start + n; return true;
+}
+fn utc(s: const u8[:], v: Span&) -> i64 {
+    var t = Span { .. }; if !tlv(s, v, 23, t) || t.end - t.first != 13 || s[t.end - 1] != 'Z' { return -1; }
+    let digits = s[t.first..t.end - 1]; var x = 0;
+    for c in digits { if c < '0' || c > '9' { return -1; } x = x * 10 + c - 48; }
+    return x + (if x < 500000000000 { 20000000000000 } else { 19000000000000 });
+}
+struct Policy { node: u8[..253] = "", issuer: u8[..512] = "", ca: u8[..65] = "", revoked: bool = false, }
+struct Peer { node: u8[..253] = "", serial: u8[..20] = "", expires: i64 = 0, }
+fn mtls_diagnostic(rc: i64) -> const u8[:] {
+    if rc == 0 { return "ok"; } if rc == 1 { return "invalid trust policy"; } if rc == 2 { return "invalid certificate"; } if rc == 3 { return "untrusted issuer"; } if rc == 4 { return "outside validity interval"; } if rc == 5 { return "unexpected node identity"; } if rc == 6 { return "invalid client usage"; } if rc == 7 { return "revoked"; } return "invalid client proof";
+}
+fn check_date(x: i64) -> bool {
+    if x < 19500101000000 || x > 20491231235959 || x % 100 > 59 || x / 100 % 100 > 59 || x / 10000 % 100 > 23 { return false; }
+    let month = x / 100000000 % 100; let day = x / 1000000 % 100; let year = x / 10000000000;
+    let days = [31, if year % 4 == 0 { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1];
+}
+fn node_name(name: const u8[:]) -> bool {
+    if name.len == 0 || name.len > 253 || ends_with(name, ".") { return false; }
+    for part in split(name, 46) { if part.len == 0 || part.len > 63 || part[0] == 45 || part[part.len - 1] == 45 { return false; }
+        for c in part { if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 45 { return false; } } } return true;
+}
+fn attr(s: const u8[:], p: Span&, oid: const u8[:], expected: const u8[:]) -> bool {
+    var set = Span { .. }; var seq = Span { .. }; var id = Span { .. }; var value = Span { .. };
+    if !tlv(s, p, 49, set) || !tlv(s, set, 48, seq) || set.pos != set.end || !tlv(s, seq, 6, id) || s[id.first..id.end] != oid { return false; }
+    if !tlv(s, seq, 12, value) && !tlv(s, seq, 19, value) { return false; }
+    return seq.pos == seq.end && s[value.first..value.end] == expected;
+}
+fn extensions(s: const u8[:], t: Span&) -> bool {
+    var wrapper = Span { .. }; var list = Span { .. };
+    if !tlv(s, t, 163, wrapper) || t.pos != t.end || !tlv(s, wrapper, 48, list) || wrapper.pos != wrapper.end { return false; }
+    var ku = false; var eku = false; var basic = false; var ski = false; var aki = false;
+    while list.pos < list.end {
+        var seq = Span { .. }; var oid = Span { .. }; var val = Span { .. };
+        if !tlv(s, list, 48, seq) || !tlv(s, seq, 6, oid) { return false; }
+        let critical = tlv(s, seq, 1, val); if critical && s[val.first..val.end] != "\xff" { return false; }
+        if !tlv(s, seq, 4, val) || seq.pos != seq.end { return false; }
+        let id = s[oid.first..oid.end]; let data = s[val.first..val.end];
+        if id == "\x55\x1d\x0f" { if ku || (data != "\x03\x02\x07\x80" && data != "\x03\x02\x05\xa0") { return false; } ku = true; }
+        else if id == "\x55\x1d\x25" { if eku || data != "\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02" { return false; } eku = true; }
+        else if id == "\x55\x1d\x13" { if basic || data != "\x30\0" { return false; } basic = true; }
+        else if id == "\x55\x1d\x0e" && !critical && !ski { ski = true; }
+        else if id == "\x55\x1d\x23" && !critical && !aki { aki = true; }
+        else { return false; }
+    }
+    return ku && eku;
+}
+fn verify(key: const u8[:], message: const u8[:], sig: const u8[:]) -> bool {
+    var pub = mtls_ec::PublicKey { .. };
+    return mtls_ec::init(pub, key) == 0 && mtls_ec::verify_ecdsa(pub, "ECDSA-P256-SHA256-DER", message, sig) == 0;
+}
+// The caller supplies the trusted TLS 1.3 transcript hash through the client Certificate.
+fn peer_identity(s: const u8[:], policy: const Policy&, now: i64, hash: const u8[:], proof: const u8[:], out: Peer&) -> i64 {
+    if !node_name(policy.node) || policy.issuer.len == 0 || policy.ca.len != 65 || !check_date(now) { return 1; }
+    if s.len > 8192 { return 2; }
+    let algorithm = "\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
+    var source = Span { 0, 0, s.len }; var cert = Span { .. }; var t = Span { .. }; var alg = Span { .. }; var sig = Span { .. };
+    if !tlv(s, source, 48, cert) || source.pos != source.end { return 2; }
+    let start = cert.pos; if !tlv(s, cert, 48, t) || !tlv(s, cert, 48, alg) || s[alg.first..alg.end] != algorithm || !tlv(s, cert, 3, sig) || sig.end - sig.first < 2 || s[sig.first] != 0 || cert.pos != cert.end { return 2; }
+    if !verify(policy.ca, s[start..t.end], s[sig.first + 1..sig.end]) { return 3; }
+    var v = Span { .. }; var number = Span { .. };
+    if !tlv(s, t, 160, v) || s[v.first..v.end] != "\x02\x01\x02" || !tlv(s, t, 2, number) { return 2; }
+    let serial = s[number.first..number.end];
+    if serial.len < 1 || serial.len > 20 || serial[0] >= 128 || (serial[0] == 0 && (serial.len == 1 || serial[1] < 128)) { return 2; }
+    if !tlv(s, t, 48, alg) || s[alg.first..alg.end] != algorithm { return 2; }
+    let issuer = t.pos; if !tlv(s, t, 48, v) || s[issuer..v.end] != policy.issuer[..] { return 3; }
+    if !tlv(s, t, 48, v) { return 2; } let begin = utc(s, v); let expires = utc(s, v);
+    if v.pos != v.end || !check_date(begin) || !check_date(expires) || now < begin || now > expires { return 4; }
+    if !tlv(s, t, 48, v) || !attr(s, v, "\x55\x04\x0a", "system:nodes") || !attr(s, v, "\x55\x04\x03", str("system:node:", policy.node)) || v.pos != v.end { return 5; }
+    var spki = Span { .. }; var pub = Span { .. };
+    if !tlv(s, t, 48, spki) || !tlv(s, spki, 48, alg) || s[alg.first..alg.end] != "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07" || !tlv(s, spki, 3, pub) || spki.pos != spki.end || pub.end - pub.first != 66 || s[pub.first] != 0 { return 2; }
+    if !extensions(s, t) { return 6; } if policy.revoked { return 7; }
+    if hash.len != 32 { return 8; } var input = str(""); for i in 64 { input.push(32); } input.append("TLS 1.3, client CertificateVerify\0"); input.append(hash);
+    if !verify(s[pub.first + 1..pub.end], input, proof) { return 8; }
+    out = Peer { policy.node, serial, expires }; return 0;
+}
