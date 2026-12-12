@@ -1,5 +1,6 @@
 namespace mtls_ec;
 import std;
+import os;
 import .mtls_ecmod;
 import .mtls_sha;
 struct Point { x: mtls_ecmod::Num = mtls_ecmod::Num { .. }, y: mtls_ecmod::Num = mtls_ecmod::Num { .. }, z: mtls_ecmod::Num = mtls_ecmod::Num { .. } }
@@ -75,4 +76,140 @@ fn verify_ecdsa(key: const PublicKey&, algorithm: const u8[:], message: const u8
     var x = mtls_ecmod::leave(f, mtls_ecmod::mul(f, sum.x, inverse(f, square(f, sum.z))));
     if mtls_ecmod::cmp(x, n.modulus, 8) >= 0 { x = mtls_ecmod::sub_raw(x, n.modulus, 8); }
     return if mtls_ecmod::cmp(x, r, 8) == 0 { 0 } else { 4 };
+}
+
+// RFC 6979 section 3.2 with qlen = hlen = 256.
+fn mac256(key: const u8[:], data: const u8[:]) -> u8[32] {
+    assert(key.len == 32);
+    var inner: u8[64] = [54; 64];
+    var outer: u8[64] = [92; 64];
+    for i in 32 { inner[i] ^= key[i]; outer[i] ^= key[i]; }
+    var h = mtls_sha::sha256_init();
+    mtls_sha::sha256_update(h, inner);
+    mtls_sha::sha256_update(h, data);
+    let mid = mtls_sha::sha256_final(h);
+    var g = mtls_sha::sha256_init();
+    mtls_sha::sha256_update(g, outer);
+    mtls_sha::sha256_update(g, mid);
+    return mtls_sha::sha256_final(g);
+}
+fn reduce_order(n: const mtls_ecmod::Field&, x: mtls_ecmod::Num) -> mtls_ecmod::Num {
+    if mtls_ecmod::cmp(x, n.modulus, 8) >= 0 { return mtls_ecmod::sub_raw(x, n.modulus, 8); }
+    return x;
+}
+fn select_num(a: mtls_ecmod::Num, b: mtls_ecmod::Num, mask: u64) -> mtls_ecmod::Num {
+    var out = a;
+    for i in 8 { out.w[i] ^= (a.w[i] ^ b.w[i]) & mask; }
+    return out;
+}
+fn times_base(f: const mtls_ecmod::Field&, scalar: mtls_ecmod::Num) -> Point {
+    let generator = base(f);
+    var p = Point { .. };
+    for j in 256 {
+        let bit = 255 - j;
+        let mask = ((scalar.w[bit / 32] >> (bit % 32)) & 1) * mtls_ecmod::MASK;
+        let doubled = double_point(f, p);
+        let added = plus(f, doubled, generator);
+        p = Point { select_num(doubled.x, added.x, mask), select_num(doubled.y, added.y, mask), select_num(doubled.z, added.z, mask) };
+    }
+    return p;
+}
+fn der_int(bytes: const u8[:], out: u8[>..]&) {
+    var first = 0;
+    while first + 1 < bytes.len && bytes[first] == 0 { first += 1; }
+    let padded = bytes[first] >= 128;
+    out.push(2);
+    out.push((bytes.len - first + (if padded { 1 } else { 0 })) as u8);
+    if padded { out.push(0); }
+    out.append(bytes[first..]);
+}
+fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
+    if secret.len != 32 || point.len != 65 { return false; }
+    let n = order();
+    let d = mtls_ecmod::load(secret);
+    if mtls_ecmod::zero(d, 8) || mtls_ecmod::cmp(d, n.modulus, 8) >= 0 { return false; }
+    var key = PublicKey { .. };
+    if init(key, point) != 0 { return false; }
+    let f = prime();
+    let pub = times_base(f, d);
+    let zz = square(f, pub.z);
+    let px = mtls_ecmod::mul(f, key.point.x, zz);
+    let py = mtls_ecmod::mul(f, key.point.y, mtls_ecmod::mul(f, zz, pub.z));
+    if mtls_ecmod::cmp(pub.x, px, 8) != 0 || mtls_ecmod::cmp(pub.y, py, 8) != 0 { return false; }
+    let digest = mtls_sha::sha256(message);
+    let z = reduce_order(n, mtls_ecmod::load(digest));
+    var input: u8[97] = [0; 97];
+    mtls_ecmod::store(z, input[65..]);
+    var v: u8[32] = [1; 32];
+    var k: u8[32] = [0; 32];
+    for i in 32 { input[33 + i] = secret[i]; }
+    for step in 2 {
+        for i in 32 { input[i] = v[i]; }
+        input[32] = step as u8;
+        k = mac256(k, input);
+        v = mac256(k, v);
+    }
+    for attempt in 16 {
+        v = mac256(k, v);
+        let nonce = mtls_ecmod::load(v);
+        if !mtls_ecmod::zero(nonce, 8) && mtls_ecmod::cmp(nonce, n.modulus, 8) < 0 {
+            let p = times_base(f, nonce);
+            let x = mtls_ecmod::leave(f, mtls_ecmod::mul(f, p.x, inverse(f, square(f, p.z))));
+            let r = reduce_order(n, x);
+            let rd = mtls_ecmod::mul(n, mtls_ecmod::enter(n, r), d);
+            let s = mtls_ecmod::mul(n, inverse(n, mtls_ecmod::enter(n, nonce)), mtls_ecmod::add(n, z, rd));
+            if !mtls_ecmod::zero(r, 8) && !mtls_ecmod::zero(s, 8) {
+                var bytes: u8[32] = [0; 32];
+                var body = str("");
+                mtls_ecmod::store(r, bytes);
+                der_int(bytes, body);
+                mtls_ecmod::store(s, bytes);
+                der_int(bytes, body);
+                var sig = str("");
+                sig.push(48); sig.push(body.len as u8); sig.append(body);
+                if verify_ecdsa(key, "ECDSA-P256-SHA256-DER", message, sig) != 0 { return false; }
+                out.append(sig);
+                return true;
+            }
+        }
+        for i in 32 { input[i] = v[i]; }
+        input[32] = 0;
+        k = mac256(k, input[..33]);
+        v = mac256(k, v);
+    }
+    return false;
+}
+
+// RFC 5915, namedCurve secp256r1 with uncompressed publicKey.
+fn encode_sec1(scalar: const u8[:], out: u8[:]) -> bool {
+    if scalar.len != 32 || out.len != 121 { return false; }
+    let d = mtls_ecmod::load(scalar);
+    let n = order();
+    if mtls_ecmod::zero(d, 8) || mtls_ecmod::cmp(d, n.modulus, 8) >= 0 { return false; }
+    let f = prime();
+    let p = times_base(f, d);
+    if mtls_ecmod::zero(p.z, 8) { return false; }
+    let inv = inverse(f, p.z);
+    let zz = square(f, inv);
+    let x = mtls_ecmod::leave(f, mtls_ecmod::mul(f, p.x, zz));
+    let y = mtls_ecmod::leave(f, mtls_ecmod::mul(f, p.y, mtls_ecmod::mul(f, zz, inv)));
+    var result: u8[121] = [0; 121];
+    let prefix = "\x30\x77\x02\x01\x01\x04\x20";
+    let curve = "\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\xa1\x44\x03\x42\x00\x04";
+    for i in prefix.len { result[i] = prefix[i]; }
+    for i in 32 { result[7 + i] = scalar[i]; }
+    for i in curve.len { result[39 + i] = curve[i]; }
+    mtls_ecmod::store(x, result[57..89]);
+    mtls_ecmod::store(y, result[89..121]);
+    for i in 121 { out[i] = result[i]; }
+    return true;
+}
+fn generate_sec1(out: u8[:]) -> bool {
+    if out.len != 121 { return false; }
+    var candidate: u8[32] = [0; 32];
+    for attempt in 16 {
+        if !random_bytes(candidate[..]) { return false; }
+        if encode_sec1(candidate, out) { return true; }
+    }
+    return false;
 }

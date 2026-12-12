@@ -1,6 +1,8 @@
 namespace identity_mtls;
 import std;
 import .internal.mtls_ec;
+import .internal.mtls_ca;
+import .internal.crypto_pem;
 struct Span { pos: i64 = 0, first: i64 = 0, end: i64 = 0 }
 fn tlv(s: const u8[:], parent: Span&, tag: u8, out: Span&) -> bool {
     let i = parent.pos; if i < 0 || parent.end > s.len || i + 2 > parent.end || s[i] != tag { return false; }
@@ -64,6 +66,17 @@ fn verify(key: const u8[:], message: const u8[:], sig: const u8[:]) -> bool {
 }
 // The caller supplies the trusted TLS 1.3 transcript hash through the client Certificate.
 fn peer_identity(s: const u8[:], policy: const Policy&, now: i64, hash: const u8[:], proof: const u8[:], out: Peer&) -> i64 {
+    var point: u8[65] = [0; 65];
+    var peer = Peer { .. };
+    let rc = node_certificate(s, policy, now, point, peer);
+    if rc != 0 { return rc; }
+    if hash.len != 32 { return 8; } var input = str(""); for i in 64 { input.push(32); } input.append("TLS 1.3, client CertificateVerify\0"); input.append(hash);
+    if !verify(point, input, proof) { return 8; }
+    out = peer;
+    return 0;
+}
+fn node_certificate(s: const u8[:], policy: const Policy&, now: i64, point: u8[:], out: Peer&) -> i64 {
+    if point.len != 65 { return 2; }
     if !node_name(policy.node) || policy.issuer.len == 0 || policy.ca.len != 65 || !check_date(now) { return 1; }
     if s.len > 8192 { return 2; }
     let algorithm = "\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
@@ -83,7 +96,88 @@ fn peer_identity(s: const u8[:], policy: const Policy&, now: i64, hash: const u8
     var spki = Span { .. }; var pub = Span { .. };
     if !tlv(s, t, 48, spki) || !tlv(s, spki, 48, alg) || s[alg.first..alg.end] != "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07" || !tlv(s, spki, 3, pub) || spki.pos != spki.end || pub.end - pub.first != 66 || s[pub.first] != 0 { return 2; }
     if !extensions(s, t) { return 6; } if policy.revoked { return 7; }
-    if hash.len != 32 { return 8; } var input = str(""); for i in 64 { input.push(32); } input.append("TLS 1.3, client CertificateVerify\0"); input.append(hash);
-    if !verify(s[pub.first + 1..pub.end], input, proof) { return 8; }
+    for i in 65 { point[i] = s[pub.first + 1 + i]; }
     out = Peer { policy.node, serial, expires }; return 0;
+}
+
+// PKCS #10 with the empty subject and empty attributes used by the K3s agent.
+fn csr_info(point: const u8[:]) -> u8[>..] {
+    var info = str("\x30\x62\x02\x01\x00\x30\x00\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00");
+    info.append(point);
+    info.append("\xa0\x00");
+    return info;
+}
+fn local_key(key: const u8[:]) -> bool {
+    if key.len != 121 { return false; }
+    var derived: u8[121] = [0; 121];
+    return mtls_ec::encode_sec1(key[7..39], derived) && derived[..] == key;
+}
+fn node_request(key: const u8[:], csr: u8[>..]&) -> bool {
+    if csr.len != 0 || !local_key(key) { return false; }
+    let info = csr_info(key[56..]);
+    var sig = str("");
+    if !mtls_ec::sign_p256(key[7..39], key[56..], info, sig) { return false; }
+    let total = info.len + 15 + sig.len;
+    csr.push(48);
+    if total >= 128 { csr.push(129); }
+    csr.push(total as u8);
+    csr.append(info);
+    csr.append("\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02");
+    csr.push(3);
+    csr.push((sig.len + 1) as u8);
+    csr.push(0);
+    csr.append(sig);
+    return true;
+}
+fn enroll_request(key: u8[:], csr: u8[>..]&) -> bool {
+    if key.len != 121 || csr.len != 0 { return false; }
+    var fresh: u8[121] = [0; 121];
+    if !mtls_ec::generate_sec1(fresh) || !node_request(fresh, csr) { return false; }
+    for i in 121 { key[i] = fresh[i]; }
+    return true;
+}
+fn request_point(csr: const u8[:], out: u8[:]) -> bool {
+    if out.len != 65 || csr.len > 190 { return false; }
+    var src = Span { 0, 0, csr.len };
+    var outer = Span { .. };
+    var info = Span { .. };
+    var alg = Span { .. };
+    var signature = Span { .. };
+    if !tlv(csr, src, 48, outer) || src.pos != src.end { return false; }
+    let start = outer.pos;
+    if !tlv(csr, outer, 48, info) || info.end - start != 100 { return false; }
+    let point = csr[start + 33..start + 98];
+    let canonical = csr_info(point);
+    if canonical[..] != csr[start..info.end] { return false; }
+    if !tlv(csr, outer, 48, alg) || csr[alg.first..alg.end] != "\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" { return false; }
+    if !tlv(csr, outer, 3, signature) || signature.end - signature.first < 9 || csr[signature.first] != 0 || outer.pos != outer.end { return false; }
+    if !verify(point, canonical, csr[signature.first + 1..signature.end]) { return false; }
+    for i in 65 { out[i] = point[i]; }
+    return true;
+}
+
+// Only a locally provisioned trust anchor can authorize a returned certificate.
+fn accept_bundle(pem: const u8[:], anchor: const u8[:], node: const u8[:], now: i64, key: const u8[:], leaf: u8[>..]&, peer: Peer&) -> bool {
+    if pem.len > 49152 || leaf.len != 0 || !node_name(node) || !local_key(key) { return false; }
+    var cert = str("");
+    var ca = str("");
+    let next = crypto_pem::read_blocks(pem, 0, "CERTIFICATE", cert);
+    if next <= 0 { return false; }
+    let end = crypto_pem::read_blocks(pem, next, "CERTIFICATE", ca);
+    if end <= next || trim(pem[end..]).len != 0 || ca[..] != anchor { return false; }
+    var root = mtls_ca::Certificate { .. };
+    if !mtls_ca::p256_cert(anchor, now, true, "", root) { return false; }
+    var body = Span { root.body.first, root.body.first, root.body.end };
+    var fields = Span { .. };
+    var item = Span { .. };
+    if !tlv(anchor, body, 48, fields) || !tlv(anchor, fields, 160, item) || !tlv(anchor, fields, 2, item) { return false; }
+    for i in 3 { if !tlv(anchor, fields, 48, item) { return false; } }
+    if root.subject.end - fields.pos > 512 { return false; }
+    let policy = Policy { node, anchor[fields.pos..root.subject.end], anchor[root.pub.first..root.pub.end], false };
+    var candidate = Peer { .. };
+    var point: u8[65] = [0; 65];
+    if node_certificate(cert, policy, now, point, candidate) != 0 || point[..] != key[56..] { return false; }
+    leaf.append(cert);
+    peer = candidate;
+    return true;
 }

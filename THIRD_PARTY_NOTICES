@@ -1,4 +1,4 @@
-Adapted from https://github.com/kense-labs/k-crypto-ecdsa at 0a276f051eced1cb5c0967aebce4c00893b1bc93
+Adapted from https://github.com/kense-labs/k-crypto-ecdsa at 77404672ac6107761f65906facac944f84371bb4
 Adapted from https://github.com/kense-labs/k-crypto-x509 at 10c7d00e474b44eaf0baef6a86b0174e6f20e701
 Includes https://github.com/kense-labs/k-digest-sha2 at 914df653a463eb2afa2626d18326f37914916be9
 MIT License
@@ -44,3 +44,5 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Adapted trust decoder from https://github.com/kense-labs/k-crypto-x509 at 23fb36cfdc86215fb0d1b1c3ab2c4ca6accafff8 and PEM parser from https://github.com/kense-labs/k-crypto-pem at 49b12120df830028b4b6ee5bd2098a8f2b440b38 under MIT.
